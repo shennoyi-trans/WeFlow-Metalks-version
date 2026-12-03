@@ -1,6 +1,9 @@
 import { callInfo, callText, mediaFileName, writeExportTimeline, type TimelineMessage } from './exportTimeline'
 import * as fs from 'fs'
 import * as path from 'path'
+import { pipeline } from 'node:stream/promises'
+import { Transform } from 'node:stream'
+import archiver from 'archiver'
 import * as http from 'http'
 import * as https from 'https'
 import crypto from 'crypto'
@@ -9,7 +12,7 @@ import ExcelJS from 'exceljs'
 import { getEmojiPath } from 'wechat-emojis'
 import { ConfigService } from './config'
 import { wcdbService } from './wcdbService'
-import { imageDecryptService } from './imageDecryptService'
+import { imageDecryptService } from './decryption/imageDecryptService'
 import { chatService } from './chatService'
 import { videoService } from './videoService'
 import { voiceTranscribeService } from './voiceTranscribeService'
@@ -99,6 +102,7 @@ export interface ExportOptions {
   contentType?: 'text' | 'voice' | 'image' | 'video' | 'emoji' | 'file'
   dateRange?: { start: number; end: number } | null
   senderUsername?: string
+  archiveName?: string
   fileNameSuffix?: string
   fileNamingMode?: 'classic' | 'date-range'
   exportMedia?: boolean
@@ -200,6 +204,7 @@ interface MediaSourceResolution {
 }
 
 interface ExportTaskControl {
+  noteMessageRange?: (first: number | null, last: number | null) => void
   shouldPause?: () => boolean
   shouldStop?: () => boolean
   recordCreatedFile?: (filePath: string) => void
@@ -4550,11 +4555,15 @@ class ExportService {
 
       // 确定目标文件名
       const ext = path.extname(localPath) || '.gif'
-      const key = msg.emojiMd5 || String(msg.localId)
-      const fileName = mediaFileName(sessionId, msg, `${key}${ext}`)
+      const key = crypto.createHash('sha256').update(await fs.promises.readFile(localPath)).digest('hex')
+      const fileName = `${key}${ext}`
       const destPath = path.join(emojisDir, fileName)
-      const copied = await this.copyMediaWithCacheAndDedup('emoji', localPath, destPath, control)
-      if (!copied.success) return null
+      let reusable = false
+      try { reusable = crypto.createHash('sha256').update(await fs.promises.readFile(destPath)).digest('hex') === key } catch { /* first occurrence */ }
+      if (!reusable) {
+        const copied = await this.copyMediaWithCacheAndDedup('emoji', localPath, destPath, control)
+        if (!copied.success) return null
+      }
 
       return {
         relativePath: path.posix.join(mediaRelativePrefix, 'emojis', fileName),
@@ -7624,6 +7633,7 @@ class ExportService {
         writtenFiles: 1
       })
 
+      control?.noteMessageRange?.(collected.firstTime, collected.lastTime)
       return { success: true }
     } catch (e) {
       if (this.isStopError(e)) {
@@ -10229,6 +10239,104 @@ class ExportService {
     sessionOutputPaths?: Record<string, string>
     error?: string
   }> {
+    const failure = (error: string) => ({ success: false, successCount: 0, failCount: sessionIds.length, error })
+    let staging = ''
+    try {
+      if (!sessionIds.length) return failure('请选择至少一个会话')
+      await fs.promises.mkdir(outputDir, { recursive: true })
+      staging = await fs.promises.mkdtemp(path.join(outputDir, '.weflow-export-'))
+      const contents = path.join(staging, 'contents')
+      const deferredRecords: Array<(archivePath: string) => void> = []
+      let first = Infinity, last = 0
+      const localControl: ExportTaskControl = {
+        shouldStop: control?.shouldStop,
+        shouldPause: control?.shouldPause,
+        noteMessageRange(start, end) {
+          if (start && start > 0) first = Math.min(first, start)
+          if (end && end > 0) last = Math.max(last, end)
+        },
+      }
+      const progress = (p: ExportProgress) => {
+        if (p.phase !== 'complete') onProgress?.(p)
+      }
+      // Keep native transcripts available to Metalks even when a second reading format is selected.
+      const formats: ExportOptions['format'][] = options.format === 'json' ? ['json'] : ['json', options.format]
+      for (const format of formats) {
+        const dir = path.join(contents, format === 'json' ? 'conversations' : 'formats')
+        const result = await this.exportSessionFiles(sessionIds, dir, { ...options, format }, progress, localControl, deferredRecords)
+        this.throwIfStopRequested(control)
+        if (result.stopped || result.paused) {
+          return { success: true, successCount: 0, failCount: 0, paused: result.paused, stopped: result.stopped, pendingSessionIds: sessionIds }
+        }
+        if (!result.success || result.failCount || result.successCount !== sessionIds.length) {
+          const errors = Object.entries(result.failedSessionErrors || {}).map(([id, msg]) => id + '：' + msg)
+          return failure(result.error || errors.slice(0, 3).join('；') || '会话导出未完成')
+        }
+      }
+      const range = this.normalizeExportDateRange(options.dateRange)
+      const from = this.formatDateTokenBySeconds(range?.start || first)
+      const to = this.formatDateTokenBySeconds(range?.end || last)
+      const dates = from && to ? (from === to ? from : from + '-' + to) : from || to || '日期未知'
+      const defaultName = sessionIds.length === 1 ? (await this.getContactInfo(sessionIds[0])).displayName : '微信对话'
+      const name = this.sanitizeExportFileNamePart(options.archiveName?.trim() || defaultName || '微信对话')
+        .replace(/[\x00-\x1f]/g, '_').slice(0, 100) || '微信对话'
+      const temporaryZip = path.join(staging, 'export.zip')
+      onProgress?.({ current: sessionIds.length, total: sessionIds.length, currentSession: '', phase: 'exporting', phaseLabel: '生成 ZIP 压缩包' })
+      const zip = archiver('zip', { zlib: { level: 1 } })
+      zip.on('warning', (err: Error) => zip.destroy(err))
+      const check = new Transform({ transform: (chunk, _, callback) => {
+        try { this.throwIfStopRequested(control); callback(null, chunk) }
+        catch (error) { callback(error as Error) }
+      } })
+      const complete = pipeline(zip, check, fs.createWriteStream(temporaryZip, { flags: 'wx' }))
+      zip.directory(contents, false)
+      try { await Promise.all([complete, zip.finalize()]) }
+      finally { zip.abort(); await complete.catch(() => {}) }
+      this.throwIfStopRequested(control)
+      // Reserve a name exclusively before replacing the empty reservation with the finished ZIP.
+      let archivePath: string
+      for (let copy = 1; ; copy++) {
+        archivePath = path.join(outputDir, name + '_' + dates + (copy === 1 ? '' : '_' + copy) + '.zip')
+        try { await (await fs.promises.open(archivePath, 'wx')).close(); break }
+        catch (err) { if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err }
+      }
+      try { await fs.promises.rename(temporaryZip, archivePath) }
+      catch (err) { await fs.promises.unlink(archivePath); throw err }
+      control?.recordCreatedFile?.(archivePath)
+      for (const save of deferredRecords) save(archivePath)
+      onProgress?.({ current: sessionIds.length, total: sessionIds.length, currentSession: '', phase: 'complete' })
+      return { success: true, successCount: sessionIds.length, failCount: 0, successSessionIds: sessionIds,
+        sessionOutputPaths: Object.fromEntries(sessionIds.map(id => [id, archivePath])) }
+    } catch (error) {
+      if (this.isPauseError(error) || this.isStopError(error)) {
+        return { success: true, successCount: 0, failCount: 0, paused: this.isPauseError(error), stopped: this.isStopError(error), pendingSessionIds: sessionIds }
+      }
+      return failure(String(error))
+    } finally {
+      if (staging) await fs.promises.rm(staging, { recursive: true, force: true })
+    }
+  }
+
+  private async exportSessionFiles(
+    sessionIds: string[],
+    outputDir: string,
+    options: ExportOptions,
+    onProgress: (progress: ExportProgress) => void,
+    control: ExportTaskControl,
+    deferredRecords: Array<(archivePath: string) => void>
+  ): Promise<{
+    success: boolean
+    successCount: number
+    failCount: number
+    paused?: boolean
+    stopped?: boolean
+    pendingSessionIds?: string[]
+    successSessionIds?: string[]
+    failedSessionIds?: string[]
+    failedSessionErrors?: Record<string, string>
+    sessionOutputPaths?: Record<string, string>
+    error?: string
+  }> {
     let successCount = 0
     let failCount = 0
     const successSessionIds: string[] = []
@@ -10315,7 +10423,6 @@ class ExportService {
         this.isUnboundedDateRange(effectiveOptions.dateRange) &&
         !String(effectiveOptions.senderUsername || '').trim()
       const canFastSkipEmptySessions = false
-      const canTrySkipUnchangedTextSessions = canUseSessionSnapshotHints
       const precheckSessionIds = canFastSkipEmptySessions
         ? sessionIds.filter((sessionId) => !sessionMessageCountHints.has(sessionId))
         : []
@@ -10471,7 +10578,6 @@ class ExportService {
             phaseLabel: '准备导出'
           })
 
-          const fileNamingMode = this.normalizeFileNamingMode(effectiveOptions.fileNamingMode)
           const safeName = this.buildSessionExportBaseName(sessionId, sessionInfo.displayName, effectiveOptions)
           const sessionNameWithTypePrefix = effectiveOptions.sessionNameWithTypePrefix !== false
           const sessionTypePrefix = sessionNameWithTypePrefix ? await this.getSessionFilePrefix(sessionId) : ''
@@ -10491,43 +10597,7 @@ class ExportService {
           else if (effectiveOptions.format === 'weclone') ext = '.csv'
           else if (effectiveOptions.format === 'html') ext = '.html'
           const preferredOutputPath = path.join(sessionDir, `${fileNameWithPrefix}${ext}`)
-          const canTrySkipUnchanged = canTrySkipUnchangedTextSessions &&
-            typeof messageCountHint === 'number' &&
-            messageCountHint >= 0 &&
-            typeof latestTimestampHint === 'number' &&
-            latestTimestampHint > 0 &&
-            await this.pathExists(preferredOutputPath) &&
-            await this.pathExists(preferredOutputPath + '.timeline.jsonl')
-          if (canTrySkipUnchanged) {
-            const latestRecord = exportRecordService.getLatestRecord(sessionId, effectiveOptions.format)
-            const hasNoDataChange = Boolean(
-              latestRecord &&
-              latestRecord.messageCount === messageCountHint &&
-              Number(latestRecord.sourceLatestMessageTimestamp || 0) >= latestTimestampHint
-            )
-            if (hasNoDataChange) {
-              successCount++
-              successSessionIds.push(sessionId)
-              sessionOutputPaths[sessionId] = preferredOutputPath
-              activeSessionRatios.delete(sessionId)
-              completedCount++
-              emitProgress({
-                current: computeAggregateCurrent(),
-                total: sessionIds.length,
-                currentSession: sessionInfo.displayName,
-                currentSessionId: sessionId,
-                phase: 'complete',
-                phaseLabel: '无变化，已跳过',
-                estimatedTotalMessages: Math.max(0, Math.floor(messageCountHint || 0)),
-                exportedMessages: Math.max(0, Math.floor(messageCountHint || 0))
-              }, { force: true })
-              return 'done'
-            }
-          }
-
-          const outputPath = fileNamingMode === 'date-range'
-            ? await this.reserveUniqueOutputPath(preferredOutputPath, reservedOutputPaths)
-            : preferredOutputPath
+          const outputPath = await this.reserveUniqueOutputPath(preferredOutputPath, reservedOutputPaths)
 
           let result: { success: boolean; error?: string }
           if (effectiveOptions.format === 'json' || effectiveOptions.format === 'arkme-json') {
@@ -10560,12 +10630,12 @@ class ExportService {
             successSessionIds.push(sessionId)
             sessionOutputPaths[sessionId] = outputPath
             if (typeof messageCountHint === 'number' && messageCountHint >= 0) {
-              exportRecordService.saveRecord(sessionId, effectiveOptions.format, messageCountHint, {
+              deferredRecords.push(archivePath => exportRecordService.saveRecord(sessionId, effectiveOptions.format, messageCountHint, {
                 sourceLatestMessageTimestamp: typeof latestTimestampHint === 'number' && latestTimestampHint > 0
                   ? latestTimestampHint
                   : undefined,
-                outputPath
-              })
+                outputPath: archivePath
+              }))
             }
           } else {
             failCount++
@@ -10652,7 +10722,8 @@ class ExportService {
             }
           }
         })
-        await Promise.all(workers)
+        const outcomes = await Promise.allSettled(workers)
+        for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason
       }
 
       const pendingSessionIds = [...queue]

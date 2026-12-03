@@ -1,53 +1,16 @@
-﻿import { app, BrowserWindow } from 'electron'
+import { imageExtension } from './imageFormat'
+import { buildWxgfHevcCandidates } from './wxgf'
+import { getFfmpegPath, runFfmpeg } from './ffmpeg'
+import { app, BrowserWindow } from 'electron'
 import { basename, dirname, extname, join } from 'path'
 import { pathToFileURL } from 'url'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, appendFileSync } from 'fs'
 import { writeFile, rm, readdir } from 'fs/promises'
 import { homedir, tmpdir } from 'os'
 import crypto from 'crypto'
-import { ConfigService } from './config'
-import { wcdbService } from './wcdbService'
+import { ConfigService } from '../config'
+import { wcdbService } from '../wcdbService'
 import { decryptDatViaNative, nativeAddonLocation } from './nativeImageDecrypt'
-
-// 获取 ffmpeg-static 的路径
-function getStaticFfmpegPath(): string | null {
-  try {
-    // 方法1: 直接 require ffmpeg-static
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const ffmpegStatic = require('ffmpeg-static')
-
-    if (typeof ffmpegStatic === 'string') {
-      // 修复：如果路径包含 app.asar（打包后），自动替换为 app.asar.unpacked
-      let fixedPath = ffmpegStatic
-      if (fixedPath.includes('app.asar') && !fixedPath.includes('app.asar.unpacked')) {
-        fixedPath = fixedPath.replace('app.asar', 'app.asar.unpacked')
-      }
-
-      if (existsSync(fixedPath)) {
-        return fixedPath
-      }
-    }
-
-    // 方法2: 手动构建路径（开发环境）
-    const devPath = join(process.cwd(), 'node_modules', 'ffmpeg-static', 'ffmpeg.exe')
-    if (existsSync(devPath)) {
-      return devPath
-    }
-
-    // 方法3: 打包后的路径
-    if (app?.isPackaged) {
-      const resourcesPath = process.resourcesPath
-      const packedPath = join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'ffmpeg-static', 'ffmpeg.exe')
-      if (existsSync(packedPath)) {
-        return packedPath
-      }
-    }
-
-    return null
-  } catch {
-    return null
-  }
-}
 
 type DecryptResult = {
   success: boolean
@@ -468,7 +431,7 @@ export class ImageDecryptService {
       const wxgfResult = await this.unwrapWxgf(decrypted)
       decrypted = wxgfResult.data
 
-      const detectedExt = this.detectImageExtension(decrypted)
+      const detectedExt = imageExtension(decrypted)
 
       // 如果解密产物无法识别为图片，归类为“解密失败”。
       if (!detectedExt) {
@@ -1555,7 +1518,7 @@ export class ImageDecryptService {
   ): { data: Buffer; ext: string; isWxgf: boolean } | null {
     try {
       const encrypted = readFileSync(datPath)
-      const directExt = this.detectImageExtension(encrypted)
+      const directExt = imageExtension(encrypted)
       if (directExt) return { data: encrypted, ext: directExt, isWxgf: false }
 
       const candidates: Buffer[] = []
@@ -1571,7 +1534,7 @@ export class ImageDecryptService {
       }
 
       for (const candidate of candidates) {
-        const ext = this.detectImageExtension(candidate)
+        const ext = imageExtension(candidate)
         if (ext) return { data: candidate, ext, isWxgf: false }
       }
     } catch (error) {
@@ -1602,7 +1565,7 @@ export class ImageDecryptService {
 
     const aesData = payload.subarray(0, alignedAesSize)
 
-    let plainAes = Buffer.alloc(0)
+    let plainAes: Buffer = Buffer.alloc(0)
     if (aesData.length > 0) {
       const decipher = crypto.createDecipheriv('aes-128-ecb', aesKey, Buffer.alloc(0))
       decipher.setAutoPadding(false)
@@ -1612,8 +1575,8 @@ export class ImageDecryptService {
     const remaining = payload.subarray(alignedAesSize)
     if (xorSize < 0 || xorSize > remaining.length) throw new Error('invalid xor size')
 
-    let rawData = Buffer.alloc(0)
-    let decodedXor = Buffer.alloc(0)
+    let rawData: Buffer = Buffer.alloc(0)
+    let decodedXor: Buffer = Buffer.alloc(0)
     if (xorSize > 0) {
       const rawLength = remaining.length - xorSize
       if (rawLength < 0) throw new Error('invalid raw size')
@@ -1651,18 +1614,6 @@ export class ImageDecryptService {
       if (data[i] !== pad) throw new Error('invalid pkcs7 padding')
     }
     return data.subarray(0, data.length - pad)
-  }
-
-  private detectImageExtension(buffer: Buffer): string | null {
-    if (buffer.length < 12) return null
-    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) return '.gif'
-    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return '.png'
-    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return '.jpg'
-    if (buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
-      buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50) {
-      return '.webp'
-    }
-    return null
   }
 
   private bufferToDataUrl(buffer: Buffer, ext: string): string | null {
@@ -1814,7 +1765,7 @@ export class ImageDecryptService {
       }
     }
 
-    const hevcCandidates = this.buildWxgfHevcCandidates(buffer)
+    const hevcCandidates = buildWxgfHevcCandidates(buffer)
     this.logInfo('unwrapWxgf: 准备 ffmpeg 转换', {
       candidateCount: hevcCandidates.length,
       candidates: hevcCandidates.map((item) => `${item.name}:${item.data.length}`)
@@ -1834,141 +1785,11 @@ export class ImageDecryptService {
     return { data: fallback, isWxgf: true }
   }
 
-  private buildWxgfHevcCandidates(buffer: Buffer): Array<{ name: string; data: Buffer }> {
-    const units = this.extractHevcNaluUnits(buffer)
-    const candidates: Array<{ name: string; data: Buffer }> = []
-
-    const addCandidate = (name: string, data: Buffer | null | undefined): void => {
-      if (!data || data.length < 100) return
-      if (candidates.some((item) => item.data.equals(data))) return
-      candidates.push({ name, data })
-    }
-
-    // 1) 优先尝试按 VPS(32) 分组后的候选流
-    const vpsStarts: number[] = []
-    for (let i = 0; i < units.length; i += 1) {
-      const unit = units[i]
-      if (!unit || unit.length < 2) continue
-      const type = (unit[0] >> 1) & 0x3f
-      if (type === 32) vpsStarts.push(i)
-    }
-    const groups: Array<{ index: number; data: Buffer; size: number }> = []
-    for (let i = 0; i < vpsStarts.length; i += 1) {
-      const start = vpsStarts[i]
-      const end = i + 1 < vpsStarts.length ? vpsStarts[i + 1] : units.length
-      const groupUnits = units.slice(start, end)
-      if (groupUnits.length === 0) continue
-      let hasVcl = false
-      for (const unit of groupUnits) {
-        if (!unit || unit.length < 2) continue
-        const type = (unit[0] >> 1) & 0x3f
-        if (type === 19 || type === 20 || type === 1) {
-          hasVcl = true
-          break
-        }
-      }
-      if (!hasVcl) continue
-      const merged = this.mergeHevcNaluUnits(groupUnits)
-      groups.push({ index: i, data: merged, size: merged.length })
-    }
-    groups.sort((a, b) => b.size - a.size)
-    for (const group of groups) {
-      addCandidate(`group_${group.index}`, group.data)
-    }
-
-    // 2) 全量扫描提取流
-    addCandidate('scan_all_nalus', this.mergeHevcNaluUnits(units))
-
-    // 3) 兜底：直接跳过 wxgf 头喂 ffmpeg
-    addCandidate('raw_skip4', buffer.subarray(4))
-
-    return candidates
-  }
-
-  private mergeHevcNaluUnits(units: Buffer[]): Buffer {
-    if (!Array.isArray(units) || units.length === 0) return Buffer.alloc(0)
-    const merged: Buffer[] = []
-    for (const unit of units) {
-      if (!unit || unit.length < 2) continue
-      merged.push(Buffer.from([0x00, 0x00, 0x00, 0x01]))
-      merged.push(unit)
-    }
-    return Buffer.concat(merged)
-  }
-
-  private extractHevcNaluUnits(buffer: Buffer): Buffer[] {
-    const starts: number[] = []
-    let i = 4
-    while (i < buffer.length - 3) {
-      const hasPrefix4 = buffer[i] === 0x00 && buffer[i + 1] === 0x00 &&
-        buffer[i + 2] === 0x00 && buffer[i + 3] === 0x01
-      const hasPrefix3 = buffer[i] === 0x00 && buffer[i + 1] === 0x00 &&
-        buffer[i + 2] === 0x01
-      if (hasPrefix4 || hasPrefix3) {
-        starts.push(i)
-        i += hasPrefix4 ? 4 : 3
-        continue
-      }
-      i += 1
-    }
-    if (starts.length === 0) return []
-
-    const units: Buffer[] = []
-    let keptUnits = 0
-    let droppedUnits = 0
-    for (let index = 0; index < starts.length; index += 1) {
-      const start = starts[index]
-      const end = index + 1 < starts.length ? starts[index + 1] : buffer.length
-      const hasPrefix4 = buffer[start] === 0x00 && buffer[start + 1] === 0x00 &&
-        buffer[start + 2] === 0x00 && buffer[start + 3] === 0x01
-      const prefixLength = hasPrefix4 ? 4 : 3
-      const payloadStart = start + prefixLength
-      if (payloadStart >= end) continue
-      const payload = buffer.subarray(payloadStart, end)
-      if (payload.length < 2) {
-        droppedUnits += 1
-        continue
-      }
-      if ((payload[0] & 0x80) !== 0) {
-        droppedUnits += 1
-        continue
-      }
-      units.push(payload)
-      keptUnits += 1
-    }
-    return units
-  }
-
-  /**
-   * 从 wxgf 数据中提取 HEVC NALU 裸流
-   */
-  private extractHevcNalu(buffer: Buffer): Buffer | null {
-    const units = this.extractHevcNaluUnits(buffer)
-    if (units.length === 0) return null
-    const merged = this.mergeHevcNaluUnits(units)
-    return merged.length > 0 ? merged : null
-  }
-
-  /**
-   * 获取 ffmpeg 可执行文件路径
-   */
-  private getFfmpegPath(): string {
-    const staticPath = getStaticFfmpegPath()
-    this.logInfo('ffmpeg 路径检测', { staticPath, exists: staticPath ? existsSync(staticPath) : false })
-
-    if (staticPath) {
-      return staticPath
-    }
-
-    // 回退到系统 ffmpeg
-    return 'ffmpeg'
-  }
-
   /**
    * 使用 ffmpeg 将 HEVC 裸流转换为 JPG
    */
   private async convertHevcToJpg(hevcData: Buffer): Promise<Buffer | null> {
-    const ffmpeg = this.getFfmpegPath()
+    const ffmpeg = getFfmpegPath()
     this.logInfo('ffmpeg 转换开始', { ffmpegPath: ffmpeg, hevcSize: hevcData.length })
 
     const tmpDir = join(this.getTempPath(), 'weflow_hevc')
@@ -2020,56 +1841,12 @@ export class ImageDecryptService {
     label: string,
     outputArgs?: string[]
   ): Promise<Buffer | null> {
-    return new Promise((resolve) => {
-      const { spawn } = require('child_process')
-      const errChunks: Buffer[] = []
-
-      const args = [
-        '-hide_banner', '-loglevel', 'error',
-        '-y',
-        ...inputArgs,
-        ...(outputArgs || []),
-        '-vframes', '1', '-q:v', '2', '-f', 'image2', tmpOutput
-      ]
-      this.logInfo(`ffmpeg 尝试 [${label}]`, { args: args.join(' ') })
-
-      const proc = spawn(ffmpeg, args, {
-        stdio: ['ignore', 'ignore', 'pipe'],
-        windowsHide: true
-      })
-
-      proc.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk))
-
-      const timer = setTimeout(() => {
-        proc.kill('SIGKILL')
-        this.logError(`ffmpeg [${label}] 超时(15s)`)
-        resolve(null)
-      }, 15000)
-
-      proc.on('close', (code: number) => {
-        clearTimeout(timer)
-        if (code === 0 && existsSync(tmpOutput)) {
-          try {
-            const jpgBuf = readFileSync(tmpOutput)
-            if (jpgBuf.length > 0) {
-              this.logInfo(`ffmpeg [${label}] 成功`, { outputSize: jpgBuf.length })
-              resolve(jpgBuf)
-              return
-            }
-          } catch (e) {
-            this.logError(`ffmpeg [${label}] 读取输出失败`, e)
-          }
-        }
-        const errMsg = Buffer.concat(errChunks).toString().trim()
-        this.logInfo(`ffmpeg [${label}] 失败`, { code, error: errMsg })
-        resolve(null)
-      })
-
-      proc.on('error', (err: Error) => {
-        clearTimeout(timer)
-        this.logError(`ffmpeg [${label}] 进程错误`, err)
-        resolve(null)
-      })
+    return runFfmpeg([
+      '-y', ...inputArgs, ...(outputArgs || []),
+      '-vframes', '1', '-q:v', '2', '-f', 'image2', tmpOutput
+    ], {
+      executable: ffmpeg, outputPath: tmpOutput, timeoutMs: 15000,
+      onFailure: error => this.logInfo(`ffmpeg [${label}] 失败`, { error })
     })
   }
 

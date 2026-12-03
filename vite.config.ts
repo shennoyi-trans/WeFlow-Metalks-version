@@ -110,6 +110,7 @@ export default defineConfig({
                 'fsevents',
                 'whisper-node',
                 'shelljs',
+                'archiver',
                 'exceljs',
                 'node-llama-cpp',
                 '@vscode/sudo-prompt',
@@ -222,6 +223,7 @@ export default defineConfig({
                 'better-sqlite3',
                 'koffi',
                 'fsevents',
+                'archiver',
                 'exceljs'
               ],
               output: {

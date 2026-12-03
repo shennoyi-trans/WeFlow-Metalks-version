@@ -24,6 +24,7 @@
   },
   "dependencies": {
     "@vscode/sudo-prompt": "^9.3.2",
+    "archiver": "^5.3.2",
     "echarts": "^6.0.0",
     "echarts-for-react": "^3.0.2",
     "electron-store": "^11.0.2",
@@ -75,6 +76,7 @@
     }
   },
   "build": {
+    "beforePack": "./scripts/patch-wcdb-expiry.cjs",
     "appId": "com.WeFlow.app",
     "publish": {
       "provider": "github",

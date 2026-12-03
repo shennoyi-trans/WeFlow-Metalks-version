@@ -1,0 +1,21 @@
+[
+  {
+    "case": "original",
+    "exit_code": 0,
+    "stdout": "{\"protection\":-101}",
+    "stderr": ""
+  },
+  {
+    "case": "source",
+    "exit_code": 0,
+    "stdout": "{\"protection\":0,\"init\":0,\"shutdown\":0}",
+    "stderr": ""
+  },
+  {
+    "case": "packaged",
+    "exit_code": 0,
+    "stdout": "{\"protection\":0,\"init\":0,\"shutdown\":0}",
+    "stderr": "",
+    "sha256": "8dd968316c80f3daaae369d03b493c5abb0e2fff6b8dc8a58d73fe10499ed1e0"
+  }
+]

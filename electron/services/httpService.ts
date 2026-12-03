@@ -1,4 +1,4 @@
-﻿/**
+/**
  * HTTP API 服务
  * 提供 ChatLab 标准化格式的消息查询 API
  */
@@ -11,7 +11,7 @@ import { chatService, Message } from './chatService'
 import { wcdbService } from './wcdbService'
 import { ConfigService } from './config'
 import { videoService } from './videoService'
-import { imageDecryptService } from './imageDecryptService'
+import { imageDecryptService } from './decryption/imageDecryptService'
 import { groupAnalyticsService } from './groupAnalyticsService'
 import { snsService } from './snsService'
 

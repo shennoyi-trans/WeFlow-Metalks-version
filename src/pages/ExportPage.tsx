@@ -2390,6 +2390,7 @@ function ExportPage() {
     }
   }, [exportStatsRangeOptions])
 
+  const [archiveName, setArchiveName] = useState('微信对话')
   const [exportDialog, setExportDialog] = useState<ExportDialogState>({
     open: false,
     intent: 'manual',
@@ -4922,6 +4923,7 @@ function ExportPage() {
 
   const openExportDialog = useCallback((payload: Omit<ExportDialogState, 'open' | 'intent'> & { intent?: ExportDialogState['intent'] }) => {
     const dynamicDefaultRangeSelection = resolveDynamicExportSelection(exportDefaultDateRangeSelection, new Date())
+    setArchiveName(payload.sessionNames.length === 1 ? payload.sessionNames[0] || '微信对话' : '微信对话')
     setExportDialog({ open: true, intent: payload.intent || 'manual', ...payload })
     setIsTimeRangeDialogOpen(false)
     setTimeRangeBounds(null)
@@ -6173,7 +6175,7 @@ function ExportPage() {
     const isAutomationCreateIntent = exportDialog.intent === 'automation-create'
     const exportOptions = exportDialog.scope === 'sns'
       ? undefined
-      : buildExportOptions(exportDialog.scope, exportDialog.contentType, effectiveOptionsState)
+      : { ...buildExportOptions(exportDialog.scope, exportDialog.contentType, effectiveOptionsState), archiveName: archiveName.trim() }
     const snsOptions = exportDialog.scope === 'sns'
       ? buildSnsExportOptions(effectiveOptionsState)
       : undefined
@@ -10395,6 +10397,16 @@ function ExportPage() {
                       <span key={name} className="scope-item">{name}</span>
                     ))}
                     {exportDialog.sessionNames.length > 20 && <span className="scope-item">... 还有 {exportDialog.sessionNames.length - 20} 个</span>}
+                  </div>
+                </div>
+              )}
+
+              {exportDialog.scope !== 'sns' && (
+                <div className="dialog-section dialog-archive-name">
+                  <h4><label htmlFor="export-archive-name">压缩包名称</label></h4>
+                  <div className="dialog-input-row">
+                    <input id="export-archive-name" type="text" value={archiveName} maxLength={100} placeholder="微信对话"
+                      onChange={event => setArchiveName(event.target.value)} />
                   </div>
                 </div>
               )}

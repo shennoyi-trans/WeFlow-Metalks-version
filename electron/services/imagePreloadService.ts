@@ -1,4 +1,4 @@
-import { imageDecryptService } from './imageDecryptService'
+import { imageDecryptService } from './decryption/imageDecryptService'
 
 type PreloadImagePayload = {
   sessionId?: string

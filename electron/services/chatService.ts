@@ -1,3 +1,6 @@
+import { LocalEmojiResolver } from './decryption/localEmoji'
+import { findEmoticonKey } from './decryption/emoticonKey'
+const localEmojiResolver = new LocalEmojiResolver(findEmoticonKey)
 import { join, dirname, basename, extname } from 'path'
 import { existsSync, mkdirSync, readdirSync, statSync, readFileSync, writeFileSync, copyFileSync, unlinkSync, watch, promises as fsPromises } from 'fs'
 import { createRequire } from 'module'
@@ -16,7 +19,7 @@ import { SessionStatsCacheService, SessionStatsCacheEntry, SessionStatsCacheStat
 import { GroupMyMessageCountCacheService, GroupMyMessageCountCacheEntry } from './groupMyMessageCountCacheService'
 import { exportCardDiagnosticsService } from './exportCardDiagnosticsService'
 import { voiceTranscribeService } from './voiceTranscribeService'
-import { ImageDecryptService } from './imageDecryptService'
+import { ImageDecryptService } from './decryption/imageDecryptService'
 import { CONTACT_REGION_LOOKUP_DATA } from './contactRegionLookupData'
 import { LRUCache } from '../utils/LRUCache.js'
 
@@ -2495,8 +2498,8 @@ class ChatService {
 
     const candidates = [
       // 1. 标准结构: root/wxid/db_storage/emoticon
-      join(rootDbPath, myWxid, 'db_storage', 'emoticon', 'emoticon.db'),
-      join(rootDbPath, myWxid, 'db_storage', 'emotion', 'emoticon.db'),
+      join(accountDir, 'db_storage', 'emoticon', 'emoticon.db'),
+      join(accountDir, 'db_storage', 'emotion', 'emoticon.db'),
     ]
 
     for (const p of candidates) {
@@ -11648,6 +11651,12 @@ class ChatService {
       return accountDirWithWxid
     }
 
+    // Account directories commonly carry a path-specific suffix.
+    try {
+      const candidates = readdirSync(normalized).filter(name => name.startsWith(wxid + '_') &&
+        existsSync(join(normalized, name, 'business', 'emoticon')))
+      if (candidates.length === 1) return join(normalized, candidates[0])
+    } catch { /* dbPath may already be the account directory */ }
     // 兜底：返回 dbPath 本身（可能 dbPath 已经是账号目录）
     return normalized
   }
@@ -11871,6 +11880,16 @@ class ChatService {
    */
   async downloadEmojiFile(msg: Message): Promise<string | null> {
     if (!msg.emojiMd5) return null
+    const root = this.configService.get('dbPath')
+    const account = this.resolveAccountDir(root || '', this.configService.get('myWxid') || '')
+    const local = await localEmojiResolver.resolve(msg.emojiMd5, account || '', this.getEmojiCacheDir())
+    if (local) {
+      msg.emojiLocalPath = local
+      emojiCache.set(msg.emojiMd5, local)
+      return local
+    }
+    // Export is local-only by default. Explicit opt-in retains the old CDN fallback.
+    if (process.env.WEFLOW_EMOJI_ALLOW_NETWORK !== '1') return null
     let url = msg.emojiCdnUrl
 
     // 尝试获取 URL

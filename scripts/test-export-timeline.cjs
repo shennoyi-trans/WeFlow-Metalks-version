@@ -52,7 +52,7 @@ function makeService(rows, fixture) {
     './exportTimeline': timeline,
     './config': { ConfigService: class {} },
     './wcdbService': { wcdbService },
-    './imageDecryptService': {
+    './decryption/imageDecryptService': {
       imageDecryptService: {
         resolveCachedImage: async () => ({ success: true, localPath: 'data:image/png;base64,' + png }),
       },
@@ -180,7 +180,7 @@ test('JSON and media-only TXT keep original IDs, dates, media and call outcomes'
     assert.ok(detailed.messages.some((m) => m.platformMessageId === e.serverId))
   }
   for (const e of exported) {
-    assert.match(path.basename(e.relativePath), /^2023-11-14T22-13-20Z_[0-9a-f]{16}_/)
+    assert.match(path.basename(e.relativePath), e.kind === 'emoji' ? /^[0-9a-f]{64}\./ : /^2023-11-14T22-13-20Z_[0-9a-f]{16}_/)
     assert.ok(fs.statSync(path.join(dir, e.relativePath)).isFile())
   }
   assert.deepEqual(
@@ -268,4 +268,68 @@ test('cancelled index keeps previous contents; missing timestamps remain unknown
   )
   assert.equal(fs.readFileSync(output + '.timeline.jsonl', 'utf8'), before)
   assert.equal(fs.readdirSync(dir).length, 1)
+})
+test('one ZIP per task preserves both chats, relative originals and requested dates', async (t) => {
+  const JSZip = require('jszip')
+  const dir = workspace(t)
+  const destination = path.join(dir, 'out')
+  const sample = path.join(dir, 'sample.mp4')
+  fs.writeFileSync(sample, 'sample video')
+  const first = Math.floor(new Date(2026, 1, 3, 13).getTime() / 1000)
+  const last = Math.floor(new Date(2026, 1, 9, 18).getTime() / 1000)
+  const service = makeService([first, last].map((time, i) => ({
+    local_type: i ? 43 : 1, local_id: i + 1, create_time: time, server_id: String(22 + i),
+    sender_username: 'peer', message_content: i ? '' : 'hello', video_md5: 'a'.repeat(32)
+  })), sample)
+  service.triggerMediaFileCacheCleanup = () => {}
+  service.getConfiguredDbPath = () => 'synthetic'
+  const options = { format: 'json', archiveName: '同学聚会', exportMedia: true, exportVideos: true,
+    sessionNameWithTypePrefix: false, exportWriteLayout: 'A' }
+  const ids = ['peer', 'other']
+  const result = await service.exportSessions(ids, destination, options)
+  assert.equal(result.success, true, result.error)
+  const zipPath = result.sessionOutputPaths.peer
+  assert.equal(result.sessionOutputPaths.other, zipPath)
+  assert.deepEqual(fs.readdirSync(destination), ['同学聚会_20260203-20260209.zip'])
+  const zip = await JSZip.loadAsync(fs.readFileSync(zipPath), { checkCRC32: true })
+  const entries = Object.keys(zip.files).filter(n => n.endsWith('.json'))
+  assert.equal(entries.length, 2)
+  for (const entry of entries) {
+    const event = JSON.parse((await zip.file(entry + '.timeline.jsonl').async('string')).trim())
+    assert.equal(await zip.file(path.posix.join(path.posix.dirname(entry), event.relativePath)).async('string'), 'sample video')
+  }
+  const repeat = await service.exportSessions(ids, destination, options)
+  assert.match(repeat.sessionOutputPaths.peer, /_2\.zip$/)
+  const fixed = await service.exportSessions(['peer'], destination, { ...options, format: 'txt',
+    dateRange: { start: first - 86400, end: last + 86400 } })
+  assert.equal(fixed.success, true, fixed.error)
+  assert.equal(path.basename(fixed.sessionOutputPaths.peer), '同学聚会_20260202-20260210.zip')
+  const extra = await JSZip.loadAsync(fs.readFileSync(fixed.sessionOutputPaths.peer))
+  assert.ok(Object.keys(extra.files).some(n => n.startsWith('formats/') && n.endsWith('.txt')))
+  const before = fs.readdirSync(destination)
+  const paused = await service.exportSessions(ids, destination, options, undefined, { shouldPause: () => true })
+  assert.equal(paused.paused, true)
+  assert.deepEqual(paused.pendingSessionIds, ids)
+  assert.deepEqual(fs.readdirSync(destination), before)
+})
+
+test('identical stickers share a file while keeping both timeline messages', async (t) => {
+  const dir = workspace(t)
+  const sample = path.join(dir, 'sample.mp4')
+  fs.writeFileSync(sample, 'fixture')
+  const service = makeService([0, 1].map(i => ({
+    local_type: 47, local_id: i + 1, create_time: 1700000000 + i,
+    server_id: String(100 + i), sender_username: 'peer', message_content: '',
+  })), sample)
+  const output = path.join(dir, 'stickers.json')
+  const result = await service.exportSessionToDetailedJson('peer', output, {
+    format: 'json', exportWriteLayout: 'B', exportMedia: true, exportEmojis: true,
+  })
+  assert.equal(result.success, true, result.error)
+  const events = fs.readFileSync(output + '.timeline.jsonl', 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(events.length, 2)
+  assert.equal(events[0].availability, 'exported')
+  assert.equal(events[1].availability, 'exported')
+  assert.equal(events[0].relativePath, events[1].relativePath)
+  assert.equal(JSON.parse(fs.readFileSync(output, 'utf8')).messages.length, 2)
 })
