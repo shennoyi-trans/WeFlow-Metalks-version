@@ -104,6 +104,41 @@ export interface TimelineOptions {
   beforePublish: (destination: string) => Promise<void>
 }
 
+// A second device may leave an answer bubble here and a duration bubble
+// later. Room IDs stay private and are compared as strings, never JS numbers.
+export function pairedCallTimes(rows: readonly TimelineMessage[], checkCancelled = () => {}) {
+  type Entry = { row: TimelineMessage; time: number; info: ReturnType<typeof callInfo> }
+  const rooms = new Map<string, Entry[]>()
+  const matched = new Map<TimelineMessage, {
+    durationSeconds: number; answerEventTimeUtc: string; endEventTimeUtc: string
+  }>()
+  let index = 0
+  for (const row of rows) {
+    if (index++ % 256 === 0) checkCancelled()
+    if (row.localType !== 50) continue
+    const xml = String(row.content || '').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    const room = /<roomid\b[^>]*>\s*(?:<!\[CDATA\[)?([1-9]\d*)(?:\]\]>)?\s*<\/roomid>/i.exec(xml)?.[1]
+    if (!room) continue
+    const entries = rooms.get(room) ?? []
+    if (entries.length < 3) entries.push({ row, time: timestamp(row) ?? 0, info: callInfo(xml) })
+    rooms.set(room, entries)
+  }
+  for (const entries of rooms.values()) {
+    if (entries.length !== 2) continue
+    const [answer, end] = entries.sort((a, b) => a.time - b.time)
+    const duration = end.info.durationSeconds
+    if (!answer.time || answer.info.status !== 'answered_elsewhere' || !duration ||
+        answer.info.kind === 'unknown' || answer.info.kind !== end.info.kind ||
+        end.time <= answer.time || Math.abs(end.time - answer.time - duration) > 2) continue
+    matched.set(answer.row, {
+      durationSeconds: duration,
+      answerEventTimeUtc: new Date(answer.time * 1000).toISOString(),
+      endEventTimeUtc: new Date(end.time * 1000).toISOString(),
+    })
+  }
+  return matched
+}
+
 export async function writeExportTimeline(options: TimelineOptions): Promise<void> {
   const destination = options.outputPath + '.timeline.jsonl'
   const temporary = destination + '.' + randomUUID() + '.tmp'
@@ -112,7 +147,9 @@ export async function writeExportTimeline(options: TimelineOptions): Promise<voi
     try {
       let buffer = ''
       let count = 0
-      for (const row of options.rows) {
+      const rows = Array.isArray(options.rows) ? options.rows : Array.from(options.rows)
+      const timings = pairedCallTimes(rows, options.checkCancelled)
+      for (const row of rows) {
         if (count++ % 128 === 0) options.checkCancelled()
         const media = options.mediaFor(row)
         if (row.localType !== 50 && media === undefined) continue
@@ -130,7 +167,7 @@ export async function writeExportTimeline(options: TimelineOptions): Promise<voi
         }
         const details =
           row.localType === 50
-            ? { type: 'call', call: callInfo(row.content) }
+            ? { type: 'call', call: { ...callInfo(row.content), ...timings.get(row) } }
             : {
                 type: 'media',
                 kind: mediaKinds[row.localType] ?? 'file',

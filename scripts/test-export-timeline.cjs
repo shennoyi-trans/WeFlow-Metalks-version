@@ -333,3 +333,32 @@ test('identical stickers share a file while keeping both timeline messages', asy
   assert.equal(events[0].relativePath, events[1].relativePath)
   assert.equal(JSON.parse(fs.readFileSync(output, 'utf8')).messages.length, 2)
 })
+
+test('timeline enriches only a unique matching room with a consistent end event', async (t) => {
+  const outputPath = path.join(workspace(t), 'calls.json')
+  const event = (id, time, room, text, kind = 0) => ({
+    localType: 50, createTime: 1700000000 + time, localId: id, senderUsername: 'me', isSend: true,
+    content: '<voipmsg><room_type>'+kind+'</room_type><roomid>'+room+'</roomid><duration>0</duration><msg><![CDATA['+text+']]></msg></voipmsg>',
+  })
+  const room = '9007199254740992'
+  const answer = event(1, 0, room, '已在其它设备接听')
+  const end = event(2, 84, room, '通话时长 01:23')
+  const other = event(3, 84, '9007199254740993', '通话时长 01:23')
+  const rows = [end, other, answer]
+  await timeline.writeExportTimeline({
+    outputPath, sessionId: 'test', rows: rows.values(), mediaFor: () => undefined,
+    checkCancelled: () => {}, beforePublish: async () => {},
+  })
+  const data = fs.readFileSync(outputPath + '.timeline.jsonl', 'utf8')
+  const results = data.trim().split('\n').map(JSON.parse)
+  assert.equal(results.length, 3)
+  assert.equal(data.includes(room), false)
+  assert.deepEqual(results[2].call, {
+    kind: 'video', status: 'answered_elsewhere', summary: '已在其它设备接听', durationSeconds: 83,
+    answerEventTimeUtc: '2023-11-14T22:13:20.000Z', endEventTimeUtc: '2023-11-14T22:14:44.000Z',
+  })
+  for (const invalid of [[answer], [answer, other], [answer, end, end],
+    [answer, event(4, 120, room, '通话时长 01:23')], [answer, event(5, 83, room, '通话时长 01:23', 1)]]) {
+    assert.equal(timeline.pairedCallTimes(invalid).size, 0)
+  }
+})
