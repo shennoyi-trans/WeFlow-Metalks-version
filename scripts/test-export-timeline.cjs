@@ -362,3 +362,45 @@ test('timeline enriches only a unique matching room with a consistent end event'
     assert.equal(timeline.pairedCallTimes(invalid).size, 0)
   }
 })
+
+test('interrupted calls retain the original wording and supply explicit duration without media', async (t) => {
+  const outputPath = path.join(workspace(t), 'interrupted.json')
+  const rows = []
+  const cases = [
+    { text: '通话中断 12:34', seconds: 754, kind: 0 },
+    { text: '通话中断 01:02:03', seconds: 3723, kind: 0 },
+    { text: '通话中断：02:09', seconds: 129, kind: 1 },
+    { text: '通话中断', seconds: null, kind: 0 },
+    { text: '通话中断 00:12:78', seconds: null, kind: 0 },
+  ]
+  for (const [i, { text, seconds, kind }] of cases.entries()) {
+    const start = 1700000000 + i * 5000
+    for (const [offset, msg] of [[0, '已在其他设备接听'], [seconds ?? 12, text]]) {
+      rows.push({
+        local_type: 50, local_id: rows.length + 1, create_time: start + offset,
+        server_id: String(1000 + rows.length), sender_username: 'peer', computed_is_send: 0,
+        message_content: '<voipmsg><room_type>' + kind + '</room_type><roomid>' + (i + 1) +
+          '</roomid><duration>0</duration><msg><![CDATA[' + msg + ']]></msg></voipmsg>',
+      })
+    }
+  }
+  const service = makeService(rows, path.join(path.dirname(outputPath), 'sample.mp4'))
+  const result = await service.exportSessionToDetailedJson('peer', outputPath, {
+    format: 'json', exportWriteLayout: 'B', exportMedia: false,
+  })
+  assert.equal(result.success, true, result.error)
+  const events = fs.readFileSync(outputPath + '.timeline.jsonl', 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(events.length, rows.length)
+  for (const [i, { text, seconds, kind }] of cases.entries()) {
+    const answer = events[2 * i].call
+    const end = events[2 * i + 1].call
+    assert.equal(end.status, 'interrupted')
+    assert.equal(end.kind, kind === 0 ? 'video' : 'voice')
+    assert.equal(end.summary, text)
+    assert.equal(end.durationSeconds, seconds)
+    assert.equal(answer.status, 'answered_elsewhere')
+    assert.equal(answer.durationSeconds, seconds)
+    assert.equal(answer.answerEventTimeUtc, seconds ? events[2 * i].timeUtc : undefined)
+    assert.equal(answer.endEventTimeUtc, seconds ? events[2 * i + 1].timeUtc : undefined)
+  }
+})

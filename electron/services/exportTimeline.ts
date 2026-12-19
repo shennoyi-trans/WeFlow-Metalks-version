@@ -70,7 +70,9 @@ export function callInfo(content: string) {
           : /语音通话/.test(summary)
             ? 'voice'
             : 'unknown'
-  const duration = /(?:通话时长|duration)\s*[:：]?\s*(\d+:[0-5]\d(?::[0-5]\d)?)\b/i.exec(summary)?.[1]
+  // An interrupted call can still carry an explicit elapsed time. Never
+  // treat a malformed hours field as a shorter minutes-only duration.
+  const duration = /(?:通话时长|通话中断|duration)\s*[:：]?\s*(\d+:[0-5]\d(?::[0-5]\d)?)\b(?![:：])/i.exec(summary)?.[1]
   const durationSeconds = duration ? duration.split(':').reduce((n, v) => n * 60 + Number(v), 0) : null
   const statuses = [
     [/其他设备接听|其它设备接听/, 'answered_elsewhere'],
@@ -80,9 +82,11 @@ export function callInfo(content: string) {
     [/无应答|未接听|未接来电|no answer|missed/i, 'missed'],
     [/已接听/, 'answered'],
   ] as const
-  const status = duration
-    ? 'answered'
-    : (statuses.find(([pattern]) => pattern.test(summary))?.[1] ?? 'unknown')
+  const status = summary.includes('通话中断')
+    ? 'interrupted'
+    : duration
+      ? 'answered'
+      : (statuses.find(([pattern]) => pattern.test(summary))?.[1] ?? 'unknown')
   return { kind, status, durationSeconds, summary } as const
 }
 
